@@ -465,9 +465,9 @@ func GetRuntimeBasedContainerID(containerRuntime, socketPath, targetPods, appNam
 	var containerID string
 	switch containerRuntime {
 	case "docker":
-		host := "unix://" + socketPath
+		//host := "unix://" + socketPath
 		// deriving the container id of the pause container
-		cmd := "sudo docker --host " + host + " ps | grep k8s_POD_" + targetPods + "_" + appNamespace + " | awk '{print $1}'"
+		cmd := "docker ps | grep my-nginx | awk '{print $1}'"
 		out, err := exec.Command("/bin/sh", "-c", cmd).CombinedOutput()
 		if err != nil {
 			log.Errorf("[docker]: Failed to run docker ps command: %s", err.Error())

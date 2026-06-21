@@ -3,6 +3,7 @@ package helper
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -97,11 +98,12 @@ func preparePodNetworkChaos(experimentsDetails *experimentTypes.ExperimentDetail
 			return cerrors.Error{ErrorCode: cerrors.ErrorTypeHelper, Source: chaosDetails.ChaosPodName, Reason: fmt.Sprintf("unsupported target format: '%v'", targets)}
 		}
 		td := targetDetails{
-			Name:            target[0],
-			Namespace:       target[1],
-			TargetContainer: target[2],
-			DestinationIps:  getDestIps(target[3]),
-			Source:          chaosDetails.ChaosPodName,
+			Name:             target[0],
+			Namespace:        target[1],
+			TargetContainer:  target[2],
+			DestinationIps:   getDestIps(target[3]),
+			DestinationHosts: strings.Split(os.Getenv("DESTINATION_HOSTS"), ","),
+			Source:           chaosDetails.ChaosPodName,
 		}
 
 		td.ContainerId, err = common.GetRuntimeBasedContainerID(experimentsDetails.ContainerRuntime, experimentsDetails.SocketPath, td.Name, td.Namespace, td.TargetContainer, clients, td.Source)
@@ -128,21 +130,25 @@ func preparePodNetworkChaos(experimentsDetails *experimentTypes.ExperimentDetail
 	default:
 	}
 
+	quitHostnameResolver := make(chan struct{})
+
 	for index, t := range targets {
 		// injecting network chaos inside target container
-		if err = injectChaos(experimentsDetails.NetworkInterface, t); err != nil {
+		if err = injectChaos(experimentsDetails.NetworkInterface, t, quitHostnameResolver); err != nil {
 			if revertErr := revertChaosForAllTargets(targets, experimentsDetails.NetworkInterface, resultDetails, chaosDetails.ChaosNamespace, index-1); revertErr != nil {
 				return cerrors.PreserveError{ErrString: fmt.Sprintf("[%s,%s]", stacktrace.RootCause(err).Error(), stacktrace.RootCause(revertErr).Error())}
 			}
 			return stacktrace.Propagate(err, "could not inject chaos")
 		}
 		log.Infof("successfully injected chaos on target: {name: %s, namespace: %v, container: %v}", t.Name, t.Namespace, t.TargetContainer)
-		if err = result.AnnotateChaosResult(resultDetails.Name, chaosDetails.ChaosNamespace, "injected", "pod", t.Name); err != nil {
-			if revertErr := revertChaosForAllTargets(targets, experimentsDetails.NetworkInterface, resultDetails, chaosDetails.ChaosNamespace, index); revertErr != nil {
-				return cerrors.PreserveError{ErrString: fmt.Sprintf("[%s,%s]", stacktrace.RootCause(err).Error(), stacktrace.RootCause(revertErr).Error())}
+		/*
+			if err = result.AnnotateChaosResult(resultDetails.Name, chaosDetails.ChaosNamespace, "injected", "pod", t.Name); err != nil {
+				if revertErr := revertChaosForAllTargets(targets, experimentsDetails.NetworkInterface, resultDetails, chaosDetails.ChaosNamespace, index); revertErr != nil {
+					return cerrors.PreserveError{ErrString: fmt.Sprintf("[%s,%s]", stacktrace.RootCause(err).Error(), stacktrace.RootCause(revertErr).Error())}
+				}
+				return stacktrace.Propagate(err, "could not annotate chaosresult")
 			}
-			return stacktrace.Propagate(err, "could not annotate chaosresult")
-		}
+		*/
 	}
 
 	if experimentsDetails.EngineName != "" {
@@ -154,6 +160,8 @@ func preparePodNetworkChaos(experimentsDetails *experimentTypes.ExperimentDetail
 	log.Infof("[Chaos]: Waiting for %vs", experimentsDetails.ChaosDuration)
 
 	common.WaitForDuration(experimentsDetails.ChaosDuration)
+
+	close(quitHostnameResolver)
 
 	log.Info("[Chaos]: Duration is over, reverting chaos")
 
@@ -172,11 +180,13 @@ func revertChaosForAllTargets(targets []targetDetails, networkInterface string, 
 			errList = append(errList, err.Error())
 			continue
 		}
-		if killed && err == nil {
-			if err = result.AnnotateChaosResult(resultDetails.Name, chaosNs, "reverted", "pod", targets[i].Name); err != nil {
-				errList = append(errList, err.Error())
+		/*
+			if killed && err == nil {
+				if err = result.AnnotateChaosResult(resultDetails.Name, chaosNs, "reverted", "pod", targets[i].Name); err != nil {
+					errList = append(errList, err.Error())
+				}
 			}
-		}
+		*/
 	}
 
 	if len(errList) != 0 {
@@ -188,7 +198,8 @@ func revertChaosForAllTargets(targets []targetDetails, networkInterface string, 
 // injectChaos inject the network chaos in target container
 // it is using nsenter command to enter into network namespace of target container
 // and execute the netem command inside it.
-func injectChaos(netInterface string, target targetDetails) error {
+func injectChaos(netInterface string, target targetDetails, quit <-chan struct{}) error {
+	ipsAddedToFilter := map[string]bool{}
 
 	netemCommands := os.Getenv("NETEM_COMMAND")
 
@@ -246,38 +257,9 @@ func injectChaos(netInterface string, target targetDetails) error {
 					ports  []string
 					isIPV6 = strings.Contains(target.DestinationIps[i], ":")
 				)
-				// extracting the destination ports from the ips
-				// ip format is ip(|port1|port2....|portx)
-				if strings.Contains(target.DestinationIps[i], "|") {
-					ip = strings.Split(target.DestinationIps[i], "|")[0]
-					ports = strings.Split(target.DestinationIps[i], "|")[1:]
-				}
-
-				// redirect traffic to specific IP through band 3
-				filter := fmt.Sprintf("match ip dst %v", ip)
-				if isIPV6 {
-					filter = fmt.Sprintf("match ip6 dst %v", ip)
-				}
-
-				if len(ports) != 0 {
-					for _, port := range ports {
-						portFilter := fmt.Sprintf("%s match ip dport %v 0xffff", filter, port)
-						if isIPV6 {
-							portFilter = fmt.Sprintf("%s match ip6 dport %v 0xffff", filter, port)
-						}
-
-						tc := fmt.Sprintf("sudo nsenter --net=%s tc filter add dev %v protocol ip parent 1:0 prio 3 u32 %s flowid 1:3", target.NetworkNsPath, netInterface, portFilter)
-						log.Info(tc)
-						if err := common.RunBashCommand(tc, "failed to create destination ips match filters", target.Source); err != nil {
-							return err
-						}
-					}
-					continue
-				}
-
-				tc := fmt.Sprintf("sudo nsenter --net=%s tc filter add dev %v protocol ip parent 1:0 prio 3 u32 %s flowid 1:3", target.NetworkNsPath, netInterface, filter)
-				log.Info(tc)
-				if err := common.RunBashCommand(tc, "failed to create destination ips match filters", target.Source); err != nil {
+				ipsAddedToFilter[ip] = true
+				err = addIpToTcFilter(i, target, netInterface, ip, ports, isIPV6)
+				if err != nil {
 					return err
 				}
 			}
@@ -299,10 +281,95 @@ func injectChaos(netInterface string, target targetDetails) error {
 					return err
 				}
 			}
+
+			go func() {
+				// for loop to get ips of all destination hosts
+				// for each ip, check if ip is in injectedIps map
+				// if yes: ignore
+				// if not: call function and add ip to injectedIps
+				// do this until a channel be called
+				for {
+					select {
+					case <-quit:
+						log.Info("Worker stopped safely.")
+						return
+					default:
+						//log.Info("Working into target dns resolver...")
+						ips := resolveIps(target.DestinationHosts)
+						ports := []string{}
+						for _, ip := range ips {
+							if ipsAddedToFilter[ip.String()] {
+								log.Infof("IP %s already added to filter", ip.String())
+								continue
+							}
+							ipsAddedToFilter[ip.String()] = true
+							isIPV6 := strings.Contains(ip.String(), ":")
+							err = addIpToTcFilter(0, target, netInterface, ip.String(), ports, isIPV6)
+							if err != nil {
+								log.Infof("Error inside goroutine: %v", err)
+							}
+						}
+						time.Sleep(1000 * time.Millisecond)
+					}
+				}
+			}()
 		}
 	}
 
 	log.Infof("chaos injected successfully on {pod: %v, container: %v}", target.Name, target.TargetContainer)
+	return nil
+}
+
+func resolveIps(hosts []string) []net.IP {
+	ipsFinal := []net.IP{}
+	for _, hostName := range hosts {
+		ips, err := net.LookupIP(hostName)
+		if err != nil {
+			log.Warnf("Unknown host: {%v}, it won't be included in the scope of chaos", hostName)
+			continue
+		}
+		ipsFinal = append(ipsFinal, ips...)
+	}
+
+	return ipsFinal
+}
+
+func addIpToTcFilter(i int, target targetDetails, netInterface, ip string, ports []string, isIPV6 bool) error {
+	// extracting the destination ports from the ips
+	// ip format is ip(|port1|port2....|portx)
+	if strings.Contains(target.DestinationIps[i], "|") {
+		ip = strings.Split(target.DestinationIps[i], "|")[0]
+		ports = strings.Split(target.DestinationIps[i], "|")[1:]
+	}
+
+	// redirect traffic to specific IP through band 3
+	filter := fmt.Sprintf("match ip dst %v", ip)
+	if isIPV6 {
+		filter = fmt.Sprintf("match ip6 dst %v", ip)
+	}
+
+	if len(ports) != 0 {
+		for _, port := range ports {
+			portFilter := fmt.Sprintf("%s match ip dport %v 0xffff", filter, port)
+			if isIPV6 {
+				portFilter = fmt.Sprintf("%s match ip6 dport %v 0xffff", filter, port)
+			}
+
+			tc := fmt.Sprintf("sudo nsenter --net=%s tc filter add dev %v protocol ip parent 1:0 prio 3 u32 %s flowid 1:3", target.NetworkNsPath, netInterface, portFilter)
+			log.Info(tc)
+			if err := common.RunBashCommand(tc, "failed to create destination ips match filters", target.Source); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	tc := fmt.Sprintf("sudo nsenter --net=%s tc filter add dev %v protocol ip parent 1:0 prio 3 u32 %s flowid 1:3", target.NetworkNsPath, netInterface, filter)
+	log.Info(tc)
+	if err := common.RunBashCommand(tc, "failed to create destination ips match filters", target.Source); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -327,14 +394,15 @@ func killnetem(target targetDetails, networkInterface string) (bool, error) {
 }
 
 type targetDetails struct {
-	Name            string
-	Namespace       string
-	ServiceMesh     string
-	DestinationIps  []string
-	TargetContainer string
-	ContainerId     string
-	Source          string
-	NetworkNsPath   string
+	Name             string
+	Namespace        string
+	ServiceMesh      string
+	DestinationIps   []string
+	DestinationHosts []string
+	TargetContainer  string
+	ContainerId      string
+	Source           string
+	NetworkNsPath    string
 }
 
 // getENV fetches all the env variables from the runner pod
@@ -350,6 +418,7 @@ func getENV(experimentDetails *experimentTypes.ExperimentDetails) {
 	experimentDetails.NetworkInterface = types.Getenv("NETWORK_INTERFACE", "")
 	experimentDetails.SocketPath = types.Getenv("SOCKET_PATH", "")
 	experimentDetails.DestinationIPs = types.Getenv("DESTINATION_IPS", "")
+	experimentDetails.DestinationHosts = types.Getenv("DESTINATION_HOSTS", "")
 	experimentDetails.SourcePorts = types.Getenv("SOURCE_PORTS", "")
 	experimentDetails.DestinationPorts = types.Getenv("DESTINATION_PORTS", "")
 

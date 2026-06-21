@@ -284,6 +284,7 @@ func getPodEnv(ctx context.Context, experimentsDetails *experimentTypes.Experime
 		SetEnv("INSTANCE_ID", experimentsDetails.InstanceID).
 		SetEnv("DESTINATION_IPS", destIps).
 		SetEnv("DESTINATION_IPS_SERVICE_MESH", destIpsSvcMesh).
+		SetEnv("DESTINATION_HOSTS", experimentsDetails.DestinationHosts).
 		SetEnv("SOURCE_PORTS", experimentsDetails.SourcePorts).
 		SetEnv("DESTINATION_PORTS", experimentsDetails.DestinationPorts).
 		SetEnv("OTEL_EXPORTER_OTLP_ENDPOINT", os.Getenv(telemetry.OTELExporterOTLPEndpoint)).

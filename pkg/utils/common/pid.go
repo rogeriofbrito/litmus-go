@@ -54,7 +54,7 @@ type StateDetails struct {
 }
 
 func getDockerPID(containerID, socketPath, source string) (int, error) {
-	cmd := exec.Command("sudo", "docker", "--host", fmt.Sprintf("unix://%s", socketPath), "inspect", containerID)
+	cmd := exec.Command("docker", "inspect", containerID)
 	out, err := inspect(cmd, containerID, source)
 	if err != nil {
 		return 0, stacktrace.Propagate(err, "could not inspect container id")
